@@ -36,3 +36,9 @@ Run `Sounder --plugin-install-test` for picker/cancellation/corrupt-download che
 CanaryVoiceTune is downloaded from the developer HTTPS URL in PluginCatalog.json. No VST3 binaries or installation archives are shipped inside Sounder.app. Updates to the developer archive require a matching catalog checksum and byte count.
 
 To check only one downloaded archive, append `--plugin-id spacemodulator` (or another catalog ID) to the archive test command. The test destination remains disposable.
+
+December 2026 distribution verification: downloads stream through `URLSessionDataDelegate` into the app-owned temporary directory in bounded chunks, avoiding a CFNetwork temporary-file handoff that failed inside App Sandbox. If `pkgutil --expand-full` rejects a legacy gzip/cpio payload (reproduced with the verified TDR Nova 2.2.3 archive), the installer falls back to `pkgutil --expand` plus macOS libarchive/tar payload extraction. It checks archive paths before extraction, never executes package scripts, and retains the expected bundle identity, checksum, signature and arm64 checks before publication. The installer remains compiled into both distribution variants; App Store review policy for installation is unresolved.
+
+Architecture checks use Foundation’s Mach-O architecture inspection rather than `/usr/bin/lipo`, which invokes an Xcode tool shim unavailable inside App Sandbox. The expected arm64 CPU type remains required before installing.
+
+Verified 2026-12-11: real network installation of the unchanged catalog TDR Nova 2.2.3 ZIP succeeds in both Developer ID direct and sandbox builds, followed by loading and state capture in the real VST3 host. Test installs use disposable directories and leave the user’s existing plug-ins unchanged. This does not establish sandbox compatibility for the other nine catalog plug-ins or App Store review approval.

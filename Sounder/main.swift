@@ -933,6 +933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "enotix.Sounder") where app.processIdentifier != ProcessInfo.processInfo.processIdentifier { app.terminate() }
         do { editor = Editor(store: try AudioStore(), preferences: CommandLine.arguments.contains("--ui-test") ? nil : .standard); editor.preparesPlaybackInBackground = !CommandLine.arguments.contains("--ui-test"); editor.keepsPluginsRunning = !CommandLine.arguments.contains("--ui-test") }
         catch { NSAlert(error: error).runModal(); NSApp.terminate(nil); return }
+        SandboxFiles.restore()
         NSApp.appearance = NSAppearance(named: .darkAqua)
         let editorWindow = EditorWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 790), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window = editorWindow
@@ -1644,13 +1645,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if editor.confirmDiscard() { editor.shutdownLivePlugins(); return .terminateNow }
         return .terminateCancel
     }
+    @objc func privacyPolicy() {
+        if let url = Bundle.main.url(forResource: "PrivacyPolicy", withExtension: "html") { NSWorkspace.shared.open(url) }
+    }
     func buildMenu() {
         let main = NSMenu(); NSApp.mainMenu = main
         func menu(_ title: String, _ items: [(String, Selector, String)]) {
             let root = NSMenuItem(); root.title = title; let submenu = NSMenu(title: title); root.submenu = submenu; main.addItem(root)
             for (title, action, key) in items { let item = NSMenuItem(title: title, action: action, keyEquivalent: key); item.target = self; submenu.addItem(item) }
         }
-        menu("Sounder", [("About Sounder", #selector(about), ""), ("Audio settings", #selector(audioSettings), ""), ("Keyboard shortcuts", #selector(keyboardShortcuts), ""), ("Quit Sounder", #selector(quit), "q")])
+        menu("Sounder", [("About Sounder", #selector(about), ""), ("Privacy policy", #selector(privacyPolicy), ""), ("Audio settings", #selector(audioSettings), ""), ("Keyboard shortcuts", #selector(keyboardShortcuts), ""), ("Quit Sounder", #selector(quit), "q")])
         menu("File", [("Rename project", #selector(renameProject), ""), ("Open project", #selector(openProject), "o"), ("Save project", #selector(saveProject), "s"), ("Save project as", #selector(saveAs), ""), ("Export", #selector(exportAudio), "e")])
         if let file = main.items.last?.submenu,
            let openIndex = file.items.firstIndex(where: { $0.action == #selector(openProject) }) {
@@ -2058,6 +2062,10 @@ if CommandLine.arguments.contains("--project-name-test") {
 }
 if CommandLine.arguments.contains("--media-cleanup-test") {
     do { try runProjectMediaCleanupTests(); exit(0) } catch { fputs("FAIL: \(error)\n", stderr); exit(1) }
+}
+if CommandLine.arguments.contains("--distribution-test") {
+    do { setbuf(stdout, nil); try runDistributionTests(); exit(0) }
+    catch { fputs("FAIL: \(error)\n", stderr); exit(1) }
 }
 if CommandLine.arguments.contains("--self-test") {
     do { try runAudioTests(); exit(0) } catch { fputs("FAIL: \(error)\n", stderr); exit(1) }

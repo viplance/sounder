@@ -2,6 +2,84 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 
+/// Grants remain active for this process; bookmarks restore them on the next launch.
+/// Folder grants are explicit because legacy projects share a sibling media directory.
+enum SandboxFiles {
+    private static var active: [String: URL] = [:]
+    private static let key = "Sounder.securityScopedBookmarks"
+    static func restore() {
+        #if APPSTORE
+        let saved = UserDefaults.standard.dictionary(forKey: key) as? [String: Data] ?? [:]
+        for (_, data) in saved {
+            var stale = false
+            guard let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale),
+                  url.startAccessingSecurityScopedResource() else { continue }
+            if active[url.path] != nil { url.stopAccessingSecurityScopedResource(); continue }
+            active[url.path] = url
+            if stale { try? remember(url) }
+        }
+        #endif
+    }
+    static func remember(_ url: URL) throws {
+        #if APPSTORE
+        let data = try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+        if active[url.path] == nil, url.startAccessingSecurityScopedResource() { active[url.path] = url }
+        var saved = UserDefaults.standard.dictionary(forKey: key) as? [String: Data] ?? [:]
+        saved[url.path] = data; UserDefaults.standard.set(saved, forKey: key)
+        #endif
+    }
+    static var pluginDirectories: [URL] {
+        #if APPSTORE
+        let saved = (UserDefaults.standard.stringArray(forKey: "Sounder.pluginSearchFolders") ?? []).map { URL(fileURLWithPath: $0) }
+        return Array(Set(saved + active.values.filter { ["VST", "VST3"].contains($0.lastPathComponent) }))
+        #else
+        return []
+        #endif
+    }
+    static func rememberPluginFolder(_ url: URL) throws {
+        try remember(url)
+        #if APPSTORE
+        var paths = UserDefaults.standard.stringArray(forKey: "Sounder.pluginSearchFolders") ?? []
+        if !paths.contains(url.path) { paths.append(url.path) }
+        UserDefaults.standard.set(paths, forKey: "Sounder.pluginSearchFolders")
+        #endif
+    }
+    static var userPluginDirectory: URL {
+        // NSHomeDirectory points into the container in an App Sandbox process.
+        let home = getpwuid(getuid()).map { String(cString: $0.pointee.pw_dir) } ?? NSHomeDirectory()
+        return URL(fileURLWithPath: home).appendingPathComponent("Library/Audio/Plug-Ins/VST3", isDirectory: true)
+    }
+    static var pluginURLs: [URL] { active.values.filter { ["vst", "vst3"].contains($0.pathExtension.lowercased()) } }
+    static func requireFolder(for file: URL) throws {
+        #if APPSTORE
+        precondition(Thread.isMainThread)
+        let folder = file.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        let privateRoots = [FileManager.default.homeDirectoryForCurrentUser, FileManager.default.temporaryDirectory]
+        if privateRoots.contains(where: {
+            let path = $0.standardizedFileURL.resolvingSymlinksInPath().path
+            return folder.path == path || folder.path.hasPrefix(path + "/")
+        }) { return }
+        if active.values.contains(where: {
+            let path = $0.standardizedFileURL.resolvingSymlinksInPath().path
+            return path == folder.path || folder.path.hasPrefix(path + "/")
+        }) { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+        panel.directoryURL = folder; panel.prompt = "Allow access"; panel.canCreateDirectories = true
+        panel.message = "Allow Sounder to access this folder and its project media or export files: " + folder.path
+        guard EditorModalBackdrop.run({ panel.runModal() }) == .OK, let selected = panel.url,
+              selected.standardizedFileURL.resolvingSymlinksInPath().path == folder.path else { throw CancellationError() }
+        try remember(selected)
+        #endif
+    }
+}
+
+/// Keeps panel/drop access alive until the asynchronous import has finished.
+final class ScopedImportFiles {
+    private let urls: [URL]
+    init(_ candidates: [URL]) { urls = candidates.filter { $0.startAccessingSecurityScopedResource() } }
+    deinit { urls.forEach { $0.stopAccessingSecurityScopedResource() } }
+}
 
 /// Persist only successful opens/saves; tests can supply an isolated preferences suite.
 final class RecentProjectHistory {
@@ -476,7 +554,10 @@ final class Editor: NSObject {
         guard canEditEffects, !isInstallingPlugin else { return }
         if let installed = plugin.installed(in: PluginProcessing.installed()) { completed(installed); return }
         pluginInstaller?.close()
-        let job = PluginInstallController(plugin: plugin); pluginInstaller = job
+        let job = PluginInstallController(plugin: plugin)
+        do { try SandboxFiles.requireFolder(for: job.destinationDirectory.appendingPathComponent(plugin.bundleName)) }
+        catch { if !(error is CancellationError) { self.error(error) }; return }
+        pluginInstaller = job
         job.stateChanged = { [weak self] in self?.update() }
         job.completed = { [weak self] result in
             guard let self else { return }
@@ -545,7 +626,7 @@ final class Editor: NSObject {
         scheduleIdlePreparation()
     }
     func hint(_ key: UXHint, _ text: String) { notifications.hint(key, text) }
-    func error(_ error: Error) { notifications.show(error.localizedDescription, style: .error); activatePendingPlugins(); changed?() }
+    func error(_ error: Error) { if !(error is CancellationError) { notifications.show(error.localizedDescription, style: .error) }; activatePendingPlugins(); changed?() }
     func setAudioInput(_ input: AudioEndpoint?, trackID: UUID? = nil) {
         guard !busy else { return }
         do {
@@ -1710,10 +1791,11 @@ final class Editor: NSObject {
             guard EditorModalBackdrop.run({ panel.runModal() }) == .OK else { return false }; destination = panel.url
         }
         do { try save(to: destination!); return true }
-        catch { self.error(error); return false }
+        catch { if !(error is CancellationError) { self.error(error) }; return false }
     }
     func save(to url: URL) throws {
         guard !busy else { throw SounderError.message("Wait for the current operation before saving") }
+        try SandboxFiles.requireFolder(for: url)
         try capturePluginStates(recordUndo: true)
         var snapshot = project; snapshot.name = projectName; snapshot.timelineRange = range; snapshot.timelineCursor = cursor
         if projectURL == nil, projectName == Self.defaultProjectName {
@@ -1776,12 +1858,14 @@ final class Editor: NSObject {
     }
     func open(from url: URL) throws {
         guard !busy else { throw SounderError.message("Stop the current operation before opening a project") }
+        try SandboxFiles.requireFolder(for: url)
         recentProjects.removeIfMissing(url)
         let prepared = try PreparedProject.load(from: url)
         finishProjectOpen(prepared, from: url)
     }
     func startProjectOpen(from url: URL) throws {
         guard !busy else { throw SounderError.message("Stop the current operation before opening a project") }
+        try SandboxFiles.requireFolder(for: url)
         recentProjects.removeIfMissing(url)
         guard FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileReadNoSuchFile) }
         cancelPlaybackPreparation(); discardStandbyPlayback()
@@ -1822,6 +1906,7 @@ final class Editor: NSObject {
     }
     func startAudioExport(to url: URL, settings: ExportSettings, range: Range<Double>? = nil, metadata: AudioMetadata? = nil) throws {
         guard canExport else { return }
+        try SandboxFiles.requireFolder(for: url)
         try settings.validate()
         try (metadata ?? project.metadata).validate()
         try capturePluginStates(recordUndo: true)

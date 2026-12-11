@@ -46,14 +46,17 @@ enum PluginProcessing {
         return output
     }
     static func installed() -> [URL] {
-        let paths = ["/Library/Audio/Plug-Ins/VST", "/Library/Audio/Plug-Ins/VST3", NSHomeDirectory() + "/Library/Audio/Plug-Ins/VST", NSHomeDirectory() + "/Library/Audio/Plug-Ins/VST3"]
-        var result: [URL] = []
+        let user = SandboxFiles.userPluginDirectory
+        let paths = ["/Library/Audio/Plug-Ins/VST", "/Library/Audio/Plug-Ins/VST3",
+                     user.path, user.deletingLastPathComponent().appendingPathComponent("VST").path]
+                    + SandboxFiles.pluginDirectories.map(\.path)
+        var result: [URL] = SandboxFiles.pluginURLs
         for path in paths {
             if let files = FileManager.default.enumerator(at: URL(fileURLWithPath: path), includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
                 for case let file as URL in files where ["vst", "vst3"].contains(file.pathExtension.lowercased()) { result.append(file); files.skipDescendants() }
             }
         }
-        return result.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        return Array(Set(result)).sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 }
 
@@ -371,7 +374,7 @@ final class EffectsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         }
         if case .failure(let error) = PluginCatalog.bundled { editor.error(error) }
         let browse = PointerButton(title: "Open", target: self, action: #selector(browse)); browse.bezelStyle = .rounded; applyEffectsButtonFont(browse); browse.frame = NSRect(x: 243, y: 352, width: 78, height: 32); root.addSubview(browse)
-        let rescan = PointerButton(title: "Rescan", target: self, action: #selector(scan)); rescan.bezelStyle = .rounded; applyEffectsButtonFont(rescan); rescan.frame = NSRect(x: 327, y: 352, width: 66, height: 32); root.addSubview(rescan)
+        let rescan = PointerButton(title: "Rescan", target: self, action: #selector(authorizeScan)); rescan.bezelStyle = .rounded; applyEffectsButtonFont(rescan); rescan.frame = NSRect(x: 327, y: 352, width: 66, height: 32); root.addSubview(rescan)
         allEffects.target = self; allEffects.action = #selector(toggleAll)
         allEffects.bezelStyle = .rounded; allEffects.font = effectsControlFont
         allEffects.frame = NSRect(x: 399, y: 352, width: 92, height: 32); root.addSubview(allEffects)
@@ -517,6 +520,18 @@ final class EffectsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             return true
         } catch { editor.error(error); return false }
     }
+    @objc func authorizeScan() {
+        #if APPSTORE
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = true
+        panel.directoryURL = SandboxFiles.userPluginDirectory.deletingLastPathComponent()
+        panel.prompt = "Scan"; panel.message = "Choose the plug-in folders Sounder may scan."
+        guard EditorModalBackdrop.run({ panel.runModal() }) == .OK else { return }
+        do { for url in panel.urls { try SandboxFiles.rememberPluginFolder(url) } }
+        catch { editor.error(error); return }
+        #endif
+        scan()
+    }
     @objc func scan() { installed = PluginProcessing.installed(); plugins.setPlugins(installed) }
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
         guard effects.indices.contains(row), table.selectedRowIndexes.count <= 1 else { return nil }
@@ -547,6 +562,7 @@ final class EffectsWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         guard exists else { return }
         plugins.popover.close()
         do {
+            try SandboxFiles.remember(url)
             let host = try SNPluginHost(path: url.path, classID: "", state: nil, sampleRate: editor.project.audioFormat.sampleRate)
             let effect = PluginEffect(name: host.pluginName, path: url.path, classID: host.classID, state: try host.saveState())
             guard editor.checkpoint() else { return }

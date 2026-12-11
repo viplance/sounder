@@ -214,6 +214,7 @@ final class AudioFileProgressRow: NSView {
 
 /// Owns the import window on the main thread; decoding uses no shared cache or UI.
 final class AudioImportController: NSObject, NSWindowDelegate {
+    private var access: ScopedImportFiles?
     weak var editor: Editor?
     let urls: [URL]
     let directory: URL
@@ -235,6 +236,7 @@ final class AudioImportController: NSObject, NSWindowDelegate {
     private var lastPhase = ""
     var completed: (() -> Void)?
     init(editor: Editor, urls: [URL], placement: AudioImportPlacement = .singleTrack, destination: (track: UUID?, start: Double)? = nil) {
+        access = ScopedImportFiles(urls)
         self.editor = editor; self.urls = urls; directory = editor.audio.directory
         self.placement = placement
         sampleRate = editor.audio.sampleRate
@@ -315,6 +317,7 @@ final class AudioImportController: NSObject, NSWindowDelegate {
         }
         let results = imported, failed = failures
         DispatchQueue.main.async { [self] in
+            access = nil
             isRunning = false
             editor?.finishAudioImport(results, track: targetTrack, start: start, placement: placement)
             if failed > 0 { editor?.error(SounderError.message("Could not import \(failed) file(s). See the import window for details.")) }

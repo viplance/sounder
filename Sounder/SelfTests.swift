@@ -1216,3 +1216,43 @@ func runRecentProjectHistoryTests() throws {
     catch let error as CocoaError { try check(error.code == .fileReadNoSuchFile, "Opening a missing recent project reports the missing file") }
     try check(!editor.recentProjects.entries.contains { $0.url == url }, "The shared project-open path removes missing recent entries")
 }
+
+/// Exercises the same project/media, background import, encoder and installer paths in both distributions.
+func runDistributionTests() throws {
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.accessory)
+    func check(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw SounderError.message(message) }; print("PASS: " + message)
+    }
+    try check(Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy") != nil &&
+              Bundle.main.url(forResource: "PrivacyPolicy", withExtension: "html") != nil, "Privacy manifest and policy are bundled")
+    try check(!(try PluginCatalog.bundled.get()).isEmpty, "The plug-in installation catalog remains available")
+    try check(SandboxFiles.userPluginDirectory.path.hasSuffix("/Library/Audio/Plug-Ins/VST3") &&
+              !SandboxFiles.userPluginDirectory.path.contains("/Containers/"), "Plug-in installs target the user library, outside the app container")
+    try runProjectStorageTests()
+    try runRecentProjectHistoryTests()
+    try runAudioImportTests()
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SounderDistribution-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try AudioStore(directory: directory)
+    let source = store.freshURL()
+    let samples = (0..<4800).map { Float(sin(Double($0) * 2 * .pi * 440 / 48000)) * 0.2 }
+    try store.write(AudioSignal(channels: [samples, samples]), to: source)
+    let project = Project(tracks: [Track(name: "Distribution", clips: [Clip(name: "Tone", source: source.path, start: 0, duration: 0.1, order: 1)])])
+    for format in [ExportFormat.wav, .mp3, .ogg] {
+        var settings = ExportSettings(projectFormat: project.audioFormat); settings.format = format
+        let destination = directory.appendingPathComponent("output." + format.rawValue)
+        for _ in 0..<2 { try AudioExporter.write(project: project, store: store, settings: settings, to: destination) }
+        if format == .ogg {
+            let info = try JSONSerialization.jsonObject(with: AudioExporter.runEncoder(["--inspect-ogg", destination.path])) as! [String: Any]
+            try check(info["channels"] as? Int == 2 && info["frames"] as? Int == 4800 &&
+                      (info["rms"] as? Double ?? 0) > 0.01, "OGG export and replacement work with the bundled encoder")
+        } else {
+            let decoded = try AudioStore.decode(destination, sampleRate: 48000)
+            try check(decoded.channels.count == 2 && abs(decoded.frameCount - 4800) < 2400 &&
+                      decoded.channels[0].contains(where: { abs($0) > 0.01 }), format.title + " export and replacement work with the bundled encoder")
+        }
+    }
+    try runPluginInstallationTests()
+    print("All distribution tests passed")
+}

@@ -59,7 +59,7 @@ private final class PackageInstallLocation: NSObject, XMLParserDelegate {
 
 /// Installs only the catalog's VST3 bundle. Packages are expanded as data;
 /// installer scripts are never executed and system-wide plug-ins are untouched.
-final class PluginInstallController: NSObject, NSWindowDelegate, URLSessionDownloadDelegate {
+final class PluginInstallController: NSObject, NSWindowDelegate, URLSessionDataDelegate {
     let plugin: CatalogPlugin
     let destinationDirectory: URL
     private(set) var isRunning = false
@@ -75,12 +75,17 @@ final class PluginInstallController: NSObject, NSWindowDelegate, URLSessionDownl
     private var lastProgressTime = 0.0
     private var lastPhase = ""
     private var session: URLSession?
-    private var download: URLSessionDownloadTask?
+    private var download: URLSessionDataTask?
+    // Serialized by the URLSession delegate queue; never accumulate the archive in RAM.
+    private var downloadFile: FileHandle?
+    private var downloadFailure: Error?
+    private var downloadedBytes: Int64 = 0
+    private var expectedBytes: Int64 = 0
     private let workDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("SounderPlugin-" + UUID().uuidString)
     var stateChanged: (() -> Void)?
     var completed: ((Result<URL, Error>) -> Void)?
     var closed: (() -> Void)?
-    init(plugin: CatalogPlugin, destinationDirectory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Audio/Plug-Ins/VST3")) {
+    init(plugin: CatalogPlugin, destinationDirectory: URL = SandboxFiles.userPluginDirectory) {
         self.plugin = plugin; self.destinationDirectory = destinationDirectory
         row = AudioFileProgressRow(url: URL(fileURLWithPath: plugin.name + " " + plugin.version))
     }
@@ -107,7 +112,7 @@ final class PluginInstallController: NSObject, NSWindowDelegate, URLSessionDownl
                 configuration.timeoutIntervalForRequest = 60; configuration.timeoutIntervalForResource = 900
                 let session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
                 lock.lock(); self.session = session
-                let task = session.downloadTask(with: plugin.downloadURL); download = task
+                let task = session.dataTask(with: plugin.downloadURL); download = task
                 let stop = cancelled; lock.unlock()
                 if stop { task.cancel() }; task.resume()
             } catch { finish(.failure(error)) }
@@ -129,22 +134,39 @@ final class PluginInstallController: NSObject, NSWindowDelegate, URLSessionDownl
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(request.url?.scheme == "https" ? request : nil)
     }
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : plugin.downloadBytes
-        publish(0.70 * min(1, Double(totalBytesWritten) / Double(max(1, total))), "Downloading")
-    }
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         do {
             try check()
-            guard let response = downloadTask.response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { throw SounderError.message("The manufacturer download is unavailable") }
+            guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
+                throw SounderError.message("The manufacturer download is unavailable")
+            }
             let archive = workDirectory.appendingPathComponent("download." + plugin.archive.rawValue)
-            // URLSession owns location only until this delegate method returns.
-            try FileManager.default.moveItem(at: location, to: archive)
-            worker.async { [self] in performInstall(archive) }
-        } catch { worker.async { [self] in finish(.failure(error)) } }
+            guard FileManager.default.createFile(atPath: archive.path, contents: nil) else {
+                throw SounderError.message("Cannot create the plug-in download file")
+            }
+            downloadFile = try FileHandle(forWritingTo: archive)
+            expectedBytes = response.expectedContentLength > 0 ? response.expectedContentLength : plugin.downloadBytes
+            completionHandler(.allow)
+        } catch { downloadFailure = error; completionHandler(.cancel) }
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        do {
+            try check()
+            guard let downloadFile else { throw SounderError.message("The plug-in download file is unavailable") }
+            try downloadFile.write(contentsOf: data); downloadedBytes += Int64(data.count)
+            publish(0.70 * min(1, Double(downloadedBytes) / Double(max(1, expectedBytes))), "Downloading")
+        } catch { downloadFailure = error; dataTask.cancel() }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error { worker.async { [self] in finish(.failure(isCancelled ? CancellationError() : error)) } }
+        do { try downloadFile?.close() } catch { downloadFailure = error }
+        downloadFile = nil
+        let failure = downloadFailure ?? error
+        let archive = workDirectory.appendingPathComponent("download." + plugin.archive.rawValue)
+        worker.async { [self] in
+            if let failure { finish(.failure(isCancelled ? CancellationError() : failure)) }
+            else { performInstall(archive) }
+        }
     }
     // Only the installation worker accesses this mount. Attach/detach finish
     // before honoring cancellation so a helper cannot mount it after cleanup.
@@ -163,7 +185,7 @@ final class PluginInstallController: NSObject, NSWindowDelegate, URLSessionDownl
         lock.lock(); process = nil; lock.unlock()
         if cancellable { try check() }
         let output = String(decoding: (try? Data(contentsOf: log)) ?? Data(), as: UTF8.self)
-        guard task.terminationStatus == 0 else { throw SounderError.message("Cannot prepare \(plugin.name): " + output.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard task.terminationStatus == 0 else { throw SounderError.message("Cannot prepare \(plugin.name) (\(URL(fileURLWithPath: executable).lastPathComponent), exit \(task.terminationStatus)): " + output.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return output
     }
     private func detachImage() throws {
@@ -219,7 +241,24 @@ final class PluginInstallController: NSObject, NSWindowDelegate, URLSessionDownl
         for (index, package) in packages.enumerated() {
             try check(); publish(0.80, "Unpacking macOS package", indeterminate: true)
             let expanded = root.appendingPathComponent("package-\(index)")
-            _ = try run("/usr/sbin/pkgutil", ["--expand-full", package.path, expanded.path])
+            do { _ = try run("/usr/sbin/pkgutil", ["--expand-full", package.path, expanded.path]) }
+            catch {
+                try check()
+                // Some valid legacy gzip/cpio payloads fail --expand-full on newer macOS.
+                // Expand the package as data, then use libarchive's tar for its payloads.
+                try? FileManager.default.removeItem(at: expanded)
+                _ = try run("/usr/sbin/pkgutil", ["--expand", package.path, expanded.path])
+                for payload in files(in: expanded) where payload.lastPathComponent == "Payload" {
+                    let listing = try run("/usr/bin/tar", ["-tf", payload.path])
+                    guard listing.split(separator: "\n").allSatisfy({ !$0.hasPrefix("/") && !$0.split(separator: "/").contains("..") }) else {
+                        throw SounderError.message("Unsafe paths in the plug-in package")
+                    }
+                    let archive = payload.appendingPathExtension("archive")
+                    try FileManager.default.moveItem(at: payload, to: archive)
+                    try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+                    _ = try run("/usr/bin/tar", ["-xf", archive.path, "-C", payload.path, "--no-same-owner"])
+                }
+            }
             if let bundle = bundle(in: expanded) { return bundle }
             // Some component packages install Payload/Contents directly into
             // a bundle specified by install-location (notably TDR's packages).
@@ -250,7 +289,7 @@ final class PluginInstallController: NSObject, NSWindowDelegate, URLSessionDownl
             guard digest == plugin.sha256.lowercased() else { throw SounderError.message("The manufacturer download has changed or is incomplete. Update Sounder's plug-in catalog before installing.") }
             publish(0.80, "Unpacking plug-in", indeterminate: true)
             let source = try prepare(archive).resolvingSymlinksInPath()
-            guard let info = Bundle(url: source), info.bundleIdentifier == plugin.bundleIdentifier, let executable = info.executableURL else { throw SounderError.message("Invalid VST3 bundle") }
+            guard let info = Bundle(url: source), info.bundleIdentifier == plugin.bundleIdentifier, info.executableURL != nil else { throw SounderError.message("Invalid VST3 bundle") }
             let contentPaths = relativeFiles(in: source)
             let contents = contentPaths.map { $0.1 }
             let canonicalRoot = try canonicalPath(source)
@@ -259,7 +298,11 @@ final class PluginInstallController: NSObject, NSWindowDelegate, URLSessionDownl
                    !(try canonicalPath(file)).hasPrefix(canonicalRoot + "/") { throw SounderError.message("Unsafe link in the plug-in bundle") }
             }
             publish(0.82, "Checking Apple Silicon plug-in", indeterminate: true)
-            _ = try run("/usr/bin/lipo", ["-verify_arch", "arm64", executable.path])
+            // Read Mach-O architectures through Foundation; /usr/bin/lipo is an
+            // Xcode command shim and refuses to run inside App Sandbox.
+            guard info.executableArchitectures?.contains(NSNumber(value: 0x0100000c)) == true else {
+                throw SounderError.message("The plug-in must support Apple Silicon (arm64)")
+            }
             _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", source.path])
             try check()
             try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
