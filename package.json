@@ -17,6 +17,8 @@
     "test:plugins": "node ./scripts/test-plugins.mjs",
     "build:appstore": "node ./scripts/build-appstore.mjs",
     "build:appstore:check": "node ./scripts/build-appstore.mjs --check",
-    "test:distribution": "node ./scripts/test.mjs --distribution"
+    "test:distribution": "node ./scripts/test.mjs --distribution",
+    "release:pkg": "node ./scripts/build-pkg.mjs",
+    "release:pkg:local": "node ./scripts/build-pkg.mjs --skip-notarize"
   }
 }
